@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumni Halay</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#141033;font-family:system-ui,sans-serif;color:#fff}
+  canvas{display:block;width:100vw;height:100vh}
+  #giris{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(10,8,30,.85)}
+  #giris[hidden]{display:none}
+  form{display:flex;flex-direction:column;gap:12px;width:min(360px,90vw)}
+  input,button{font-size:16px;padding:12px;border-radius:8px;border:0}
+  button{background:#ffcf33;color:#222;font-weight:700;cursor:pointer}
+  #sil{background:#444;color:#fff}
+  #durum{position:fixed;left:8px;bottom:6px;font-size:13px;opacity:.75}
+</style>
+</head>
+<body>
+<canvas id="sahne"></canvas>
+<div id="giris">
+  <form id="form">
+    <label for="anahtar">Lumni bağlantı anahtarı</label>
+    <input id="anahtar" type="password" autocomplete="off" placeholder="Buraya yapıştır">
+    <button type="button" id="baslat">Halayı başlat</button>
+    <button type="button" id="sil">Kayıtlı anahtarı sil</button>
+    <div id="uyari" role="alert">Bu yazıyı görüyorsan kod çalışmıyor: dosyayı indirip bilgisayarda Chrome ya da Edge ile aç.</div>
+  </form>
+</div>
+<div id="durum"></div>
+<script>
+"use strict";
+const ADRES = "https://app.lumni.live/api/oyun-baglantisi/olaylar";
+
+// ---- AYARLAR ----
+const KATIL = 500, HALAY_BASI = 1000, DAMAT = 10000;
+const BIRIKSIN = true;   // true: aynı kişinin hediyeleri toplanır. false: her gönderim tek başına sayılır.
+const EN_COK_OYUNCU = 14;
+
+const $ = (id) => document.getElementById(id);
+const tuval = $("sahne"), c = tuval.getContext("2d");
+const bekle = (ms) => new Promise((tamam) => setTimeout(tamam, ms));
+const bicimli = (a) => /^[\w-]+$/.test(a);
+
+// ---- SAHNE DURUMU ----
+let halay = [];            // {kimlik, ad, renk}
+let basi = null, damat = null;
+let cildirmaSonu = 0, duyuru = null, konfeti = [], yazilar = [];
+const toplamlar = new Map();
+const sira = [];
+let siraCalisiyor = false;
+const RENKLER = ["#e63946","#2a9d8f","#f4a261","#8e7dff","#4cc9f0","#ff70a6","#90be6d"];
+let renkNo = 0;
+
+// ---- SES (davul) ----
+let ses = null;
+function davul(kuvvet) {
+  if (!ses || ses.state !== "running") return;
+  const t = ses.currentTime, o = ses.createOscillator(), g = ses.createGain();
+  o.frequency.setValueAtTime(150, t);
+  o.frequency.exponentialRampToValueAtTime(50, t + 0.2);
+  g.gain.setValueAtTime(kuvvet, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+  o.connect(g).connect(ses.destination);
+  o.start(t); o.stop(t + 0.25);
+}
+setInterval(() => {
+  const cilgin = performance.now() < cildirmaSonu;
+  if (cilgin) { davul(0.5); setTimeout(() => davul(0.3), 150); }
+  else if (halay.length || basi) davul(0.15);
+}, 300);
+
+// ---- HEDİYE İŞLEME ----
+function temizAd(ad) {
+  const t = String(ad ?? "").replace(/\p{C}/gu, "").trim();
+  return Array.from(t).slice(0, 18).join("") || "İsimsiz";
+}
+function cildir(ms) { cildirmaSonu = Math.max(cildirmaSonu, performance.now() + ms); }
+function patlat(adet) {
+  for (let i = 0; i < adet; i++) konfeti.push({
+    x: Math.random() * innerWidth, y: -Math.random() * innerHeight * 0.6,
+    hiz: 2 + Math.random() * 4, renk: RENKLER[i % RENKLER.length]
+  });
+}
+function cikar(kimlik) {
+  halay = halay.filter((k) => k.kimlik !== kimlik);
+  if (basi && basi.kimlik === kimlik) basi = null;
+  if (damat && damat.kimlik === kimlik) damat = null;
+}
+function halayaEkle(kisi) {
+  halay.push(kisi);
+  if (halay.length > EN_COK_OYUNCU) halay.shift();
+}
+function yerlestir(kisi, rol) {
+  cikar(kisi.kimlik);
+  if (rol === "damat") {
+    if (damat) halayaEkle(damat);
+    damat = kisi; patlat(250); cildir(8000);
+  } else if (rol === "basi") {
+    if (basi) halayaEkle(basi);
+    basi = kisi; patlat(80); cildir(5000);
+  } else {
+    halayaEkle(kisi); cildir(3000);
+  }
+}
+const BASLIK = { katil: "halaya katıldı!", basi: "HALAY BAŞI oldu!", damat: "DAMAT oldu!" };
+
+function duyur(kisi, rol) {
+  sira.push({ kisi, rol });
+  sirayiCalistir();
+}
+async function sirayiCalistir() {
+  if (siraCalisiyor) return;
+  siraCalisiyor = true;
+  while (sira.length) {
+    const is = sira.shift();
+    try {
+      yerlestir(is.kisi, is.rol);
+      duyuru = `${is.kisi.ad} ${BASLIK[is.rol]}`;
+      await bekle(sira.length > 5 ? 900 : 2500);
+    } catch (hata) { console.error("Etki çalışmadı:", hata); }
+    duyuru = null;
+  }
+  siraCalisiyor = false;
+}
+
+function rolu(jeton) {
+  if (jeton >= DAMAT) return "damat";
+  if (jeton >= HALAY_BASI) return "basi";
+  if (jeton >= KATIL) return "katil";
+  return null;
+}
+const DERECE = { katil: 1, basi: 2, damat: 3 };
+const roller = new Map();
+
+function yazi(metin) {
+  yazilar.push({ metin, son: performance.now() + 4000 });
+  if (yazilar.length > 5) yazilar.shift();
+}
+
+function hediyeGeldi(olay) {
+  const ad = temizAd(olay.kimden.ad);
+  cildir(2000);                       // her hediyede davulcu çıldırır
+
+  if (olay.tur === "deneme") {        // koşullara bakmadan her etki bir kez
+    yazi(`${ad}: deneme hediyesi`);
+    const damga = Date.now();
+    for (const rol of ["katil", "basi", "damat"])
+      duyur({ kimlik: `deneme-${rol}-${damga}`, ad: `${ad} ${rol === "katil" ? "1" : rol === "basi" ? "2" : "3"}`,
+              renk: RENKLER[renkNo++ % RENKLER.length] }, rol);
+    setTimeout(() => ["katil", "basi", "damat"].forEach((r) => cikar(`deneme-${r}-${damga}`)), 25000);
+    return;
+  }
+
+  const jeton = olay.hediye.jeton * olay.adet;
+  yazi(`${ad}: ${temizAd(olay.hediye.ad)} x${olay.adet} (${jeton} jeton)`);
+  const kimlik = olay.kimden.kimlik ?? `ad-${ad}`;
+  const toplam = BIRIKSIN ? (toplamlar.get(kimlik) || 0) + jeton : jeton;
+  toplamlar.set(kimlik, toplam);
+  const rol = rolu(toplam);
+  if (!rol) return;
+  const onceki = roller.get(kimlik);
+  // Zaten aynı ya da daha yüksek rolde ve sahnedeyse yeniden duyurma
+  const sahnede = [...halay, basi, damat].some((k) => k && k.kimlik === kimlik) ||
+                  sira.some((s) => s.kisi.kimlik === kimlik);
+  if (onceki && sahnede && DERECE[rol] <= DERECE[onceki]) return;
+  const yeni = onceki && DERECE[onceki] > DERECE[rol] ? onceki : rol;
+  roller.set(kimlik, yeni);
+  duyur({ kimlik, ad, renk: RENKLER[renkNo++ % RENKLER.length] }, yeni);
+}
+
+// ---- ÇİZİM ----
+function cizgi(x1, y1, x2, y2, renk, kalin) {
+  c.strokeStyle = renk; c.lineWidth = kalin; c.lineCap = "round";
+  c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+}
+function daire(x, y, r, renk) { c.fillStyle = renk; c.beginPath(); c.arc(x, y, r, 0, 7); c.fill(); }
+function metin(m, x, y, boy, renk, enCok) {
+  c.font = `bold ${boy}px system-ui,sans-serif`; c.textAlign = "center";
+  c.lineWidth = 4; c.strokeStyle = "#000"; c.lineJoin = "round";
+  c.strokeText(m, x, y, enCok); c.fillStyle = renk; c.fillText(m, x, y, enCok);
+}
+function adam(x, y, o, renk, t, faz, tip) {
+  const zip = Math.abs(Math.sin(t * 5 + faz)) * 10 * o, tek = Math.sin(t * 5 + faz);
+  const g = y - zip;
+  cizgi(x, g - 40*o, x - 12*o - Math.max(0, tek)*18*o, y - Math.max(0, tek)*16*o, "#222", 9*o);
+  cizgi(x, g - 40*o, x + 12*o + Math.max(0, -tek)*18*o, y - Math.max(0, -tek)*16*o, "#222", 9*o);
+  cizgi(x, g - 40*o, x, g - 80*o, renk, 24*o);
+  daire(x, g - 105*o, 17*o, "#f1c27d");
+  daire(x - 6*o, g - 108*o, 2.5*o, "#222"); daire(x + 6*o, g - 108*o, 2.5*o, "#222");
+  cizgi(x - 6*o, g - 98*o, x + 6*o, g - 98*o, "#8a3b2b", 3*o);
+  if (tip === "damat") {
+    c.fillStyle = "#111"; c.fillRect(x - 13*o, g - 145*o, 26*o, 26*o); c.fillRect(x - 21*o, g - 122*o, 42*o, 5*o);
+    cizgi(x - 10*o, g - 77*o, x + 8*o, g - 48*o, "#e63946", 7*o);
+  }
+  if (tip === "basi") {
+    const a = t * 9;
+    cizgi(x - 6*o, g - 74*o, x - 36*o, g - 115*o, renk, 8*o);
+    c.fillStyle = "#e63946"; c.beginPath(); c.moveTo(x - 36*o, g - 115*o);
+    c.lineTo(x - 36*o + Math.cos(a)*34*o, g - 130*o + Math.sin(a)*18*o);
+    c.lineTo(x - 36*o + Math.cos(a + .8)*30*o, g - 120*o + Math.sin(a + .8)*18*o); c.fill();
+  }
+  return g;
+}
+function davulcu(x, y, o, t, cilgin) {
+  const hiz = cilgin ? 22 : 5;
+  const sx = cilgin ? Math.sin(t * 17) * 25 * o : 0;
+  const zip = cilgin ? Math.abs(Math.sin(t * 11)) * 55 * o : Math.abs(Math.sin(t * 5)) * 5 * o;
+  c.save(); c.translate(x + sx, y - zip - 60*o); if (cilgin) c.rotate(Math.sin(t * 9) * 0.35);
+  cizgi(0, 0, -18*o, 60*o, "#222", 10*o); cizgi(0, 0, 18*o, 60*o, "#222", 10*o);
+  cizgi(0, 0, 0, -45*o, "#7b2cbf", 30*o);
+  daire(0, -72*o, 19*o, "#f1c27d");
+  daire(-7*o, -76*o, (cilgin ? 5 : 2.5)*o, "#222"); daire(7*o, -76*o, (cilgin ? 5 : 2.5)*o, "#222");
+  daire(0, -63*o, (cilgin ? 8 : 3)*o, "#5a1e14");
+  if (cilgin) for (let i = -3; i <= 3; i++) cizgi(i*5*o, -90*o, i*11*o, -108*o - Math.sin(t*30+i)*6*o, "#222", 4*o);
+  daire(0, -12*o, 34*o, "#b5451b"); daire(0, -12*o, 27*o, "#f3e9d2");
+  for (const yon of [-1, 1]) {
+    const v = Math.sin(t * hiz + yon) * 20 * o;
+    cizgi(yon*12*o, -40*o, yon*46*o, -30*o + v, "#7b2cbf", 9*o);
+    cizgi(yon*46*o, -30*o + v, yon*20*o, -12*o + v*0.4, "#d9a05b", 5*o);
+  }
+  c.restore();
+}
+function ciz(ms) {
+  requestAnimationFrame(ciz);
+  const W = tuval.width = innerWidth, H = tuval.height = innerHeight, t = ms / 1000;
+  const cilgin = ms < cildirmaSonu;
+  c.fillStyle = "#141033"; c.fillRect(0, 0, W, H);
+  c.fillStyle = "#3a2a1e"; c.fillRect(0, H * 0.82, W, H);
+  for (let i = 0; i <= 24; i++)
+    daire(i * W / 24, 14 + Math.sin(i / 2) * 8, 5, RENKLER[(i + Math.floor(t * (cilgin ? 12 : 2))) % RENKLER.length]);
+
+  const o = Math.min(1.2, H / 700, W / 500);
+  davulcu(W / 2, H * 0.62, o, t, cilgin);
+
+  const dizi = basi ? [basi, ...halay] : halay;
+  const aralik = Math.min(90 * o, (W - 100) / Math.max(1, dizi.length));
+  const bas = W / 2 - aralik * (dizi.length - 1) / 2 + Math.sin(t * 1.2) * 20;
+  const y = H * 0.86, boy = Math.min(o, aralik / 75);
+  for (let i = 1; i < dizi.length; i++)     // el ele
+    cizgi(bas + (i-1)*aralik, y - 74*boy, bas + i*aralik, y - 74*boy, "#f1c27d", 7*boy);
+  dizi.forEach((k, i) => {
+    const tip = k === basi ? "basi" : "";
+    adam(bas + i * aralik, y, boy, k.renk, t, i * 0.25, tip);
+    metin(k.ad, bas + i * aralik, y + 20 + (i % 2) * 17, 13, tip ? "#ffcf33" : "#fff", Math.max(60, aralik * 1.7));
+  });
+  if (!dizi.length) metin(`Halaya katıl: ${KATIL} jeton`, W / 2, y, 20, "#fff", W - 20);
+  if (damat) {
+    const x = W / 2 + Math.sin(t * 1.7) * Math.min(160, W * 0.3);
+    const g = adam(x, H * 0.66, o * 1.25, "#222", t, 1, "damat");
+    metin("DAMAT: " + damat.ad, x, g - 195 * o, 20, "#ffcf33", 260);
+  }
+  metin(`${KATIL}: halay · ${HALAY_BASI}: halay başı · ${DAMAT}: damat`, W / 2, 46, 15, "#ddd", W - 20);
+  if (duyuru) metin(duyuru, W / 2, H * 0.19, Math.min(40, W / 14), "#ffcf33", W - 20);
+  yazilar = yazilar.filter((v) => v.son > ms);
+  yazilar.forEach((v, i) => metin(v.metin, W / 2, 74 + i * 20, 14, "#fff", W - 20));
+  konfeti = konfeti.filter((k) => k.y < H);
+  for (const k of konfeti) { k.y += k.hiz; c.fillStyle = k.renk; c.fillRect(k.x + Math.sin(k.y / 30) * 12, k.y, 7, 11); }
+}
+requestAnimationFrame(ciz);
+
+// ---- BAĞLANTI ----
+const gorulen = new Set();
+let calisiyor = false;
+async function dinle(anahtar) {
+  if (calisiyor) return;
+  calisiyor = true;
+  let son = "";
+  while (calisiyor) {
+    let sure = 1000;
+    try {
+      const yanit = await fetch(son ? `${ADRES}?son=${encodeURIComponent(son)}` : ADRES, {
+        headers: { Authorization: `Bearer ${anahtar}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (yanit.status === 401) {
+        calisiyor = false;
+        anahtariSil();
+        $("giris").hidden = false;
+        $("uyari").textContent = "Anahtar eski ya da bağlantı kapalı. Lumni'den yeniden kopyala.";
+        $("durum").textContent = "";
+        return;
+      } else if (yanit.status === 429) {
+        sure = (await yanit.json()).bekle ?? 1000;
+      } else if (yanit.status === 400) {
+        son = "";
+      } else if (yanit.ok) {
+        const veri = await yanit.json();
+        son = veri.son;
+        $("durum").textContent = veri.canli ? "Bağlı · yayındasın" : "Bağlı · yayında değilsin";
+        for (const olay of veri.olaylar) {
+          if (olay.id !== null) {
+            if (gorulen.has(olay.id)) continue;
+            gorulen.add(olay.id);
+          }
+          try { hediyeGeldi(olay); }
+          catch (hata) { console.error("Bu hediye işlenemedi:", hata); }
+        }
+      } else {
+        $("durum").textContent = "Lumni yanıtı: " + yanit.status;
+        sure = 5000;
+      }
+    } catch (hata) {
+      console.error("Lumni'ye ulaşılamadı:", hata.name);
+      $("durum").textContent = "Lumni'ye ulaşılamadı, yeniden deneniyor";
+      sure = 5000;
+    }
+    await bekle(sure);
+  }
+}
+
+// ---- ANAHTAR ----
+function anahtariOku() { try { return localStorage.getItem("lumni-anahtar") || ""; } catch { return ""; } }
+function anahtariSakla(a) { try { localStorage.setItem("lumni-anahtar", a); } catch {} }
+function anahtariSil() { try { localStorage.removeItem("lumni-anahtar"); } catch {} }
+
+$("sil").onclick = () => { anahtariSil(); $("anahtar").value = ""; $("uyari").textContent = "Silindi."; };
+function baslat() {
+  const a = ($("anahtar").value || anahtariOku()).replace(/^[\s\uFEFF]+|[\s\uFEFF]+$/g, "");
+  if (!bicimli(a)) { $("uyari").textContent = "Kutuya yalnız anahtarı yapıştır: tek parça, başka yazı yok."; return; }
+  anahtariSakla(a);
+  $("anahtar").value = "";
+  $("uyari").textContent = "";
+  $("giris").hidden = true;
+  $("durum").textContent = "Bağlanıyor...";
+  try { ses = ses || new AudioContext(); ses.resume(); } catch {}
+  dinle(a);
+}
+$("baslat").onclick = () => {
+  try { baslat(); }
+  catch (hata) { $("giris").hidden = false; $("uyari").textContent = "Hata: " + hata.name + " " + hata.message.slice(0, 80); }
+};
+$("form").onsubmit = (e) => { e.preventDefault(); $("baslat").click(); };
+$("uyari").textContent = "";
+if (anahtariOku()) $("anahtar").placeholder = "Kayıtlı anahtar var, boş bırakabilirsin";
+</script>
+</body>
+</html>
